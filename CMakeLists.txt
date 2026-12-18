@@ -75,6 +75,9 @@ set(PROJECT_SOURCES
     
     # Components - CRC16
     components/crc16/crc16.c
+
+    # Components - Ring Buffer
+    components/ringbuf/byte_ring.c
     
     # 事件总线已移除：唯一订阅者（app_main）改用直接回调，
     # 详见 key_service.h / heat_service.h 的 register_callback 接口。
@@ -82,6 +85,7 @@ set(PROJECT_SOURCES
     # Components - Protocol
     components/protocol/modbus_slave.c
     components/protocol/at_parser.c
+    components/protocol/bt401_framer.c
     # at_command_manager.c 未加入编译：全工程零引用（机制未接入 ble_service），
     # 保留源文件待未来需要「带响应的 AT 命令队列」时再启用。
     
@@ -120,6 +124,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     app/service
     components/pid
     components/crc16
+    components/ringbuf
     # components/event_bus  (已移除)
     components/protocol
 )

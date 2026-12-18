@@ -1,8 +1,8 @@
 /**
  * @file bsp_bt401.h
- * @brief BT401 蓝牙模块驱动：UART DMA + IDLE 中断，多缓冲环形帧队列
+ * @brief BT401 蓝牙模块驱动：UART DMA + IDLE 中断，字节环形缓冲 → 任务侧 bt401_framer 成帧
  *
- * TX 由内部互斥量串行化；RX 帧在 ISR 中入队，get_frame 非阻塞。
+ * TX 由内部互斥量串行化；RX 字节在 ISR 中写入字节环，任务侧非阻塞读取。
  */
 
 #ifndef BSP_BT401_H
@@ -19,13 +19,7 @@ extern "C" {
 /* 3 个 DMA 缓冲平衡 RAM 占用与吞吐 */
 #define BT401_DMA_BUF_SIZE 128
 #define BT401_DMA_BUF_COUNT 3
-#define BT401_FRAME_QUEUE_SIZE 4
-
-/** 一帧数据 */
-typedef struct {
-    uint8_t data[BT401_DMA_BUF_SIZE];
-    uint16_t len;
-} bsp_bt401_frame_t;
+#define BT401_RX_RING_SIZE 256 /* 2 的幂，≥2 个最大 DMA 块，吸收一次突发 */
 
 /** BT401 配置 */
 typedef struct {
@@ -44,21 +38,17 @@ bsp_status_t bsp_bt401_send(const uint8_t* buf, uint16_t len);
 /** 格式化发送，返回实际字节数，<0 表示失败 */
 int bsp_bt401_printf(const char* format, ...);
 
-/** 取一帧；BSP_OK=有新帧，BSP_ERROR=无新帧 */
-bsp_status_t bsp_bt401_get_frame(bsp_bt401_frame_t* frame);
+/** 阻塞等待接收数据（信号量），timeout_ms 超时返回 false */
+bool bsp_bt401_wait_data(uint32_t timeout_ms);
 
-/** DMA 溢出计数，诊断用 */
+/** 非阻塞读取最多 max_len 字节；返回实际字节数，0 表示当前为空；不跨上下文并发调用 */
+uint16_t bsp_bt401_read_bytes(uint8_t* dst, uint16_t max_len);
+
+/** 接收字节环溢出丢弃的字节数，诊断用 */
 uint32_t bsp_bt401_get_overrun(void);
 
 /** 因 TX 互斥超时被丢弃的发送次数 */
 uint32_t bsp_bt401_get_tx_drop(void);
-
-/**
- * @brief 阻塞等待一帧到达
- * @param timeout_ms  超时(ms)，osWaitForever 表示永久等待
- * @return true 表示有新帧，此时 get_frame 必定能取到数据
- */
-bool bsp_bt401_wait_frame(uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

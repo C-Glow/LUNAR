@@ -17,10 +17,12 @@ Windows（Git Bash）同样可用。期望输出末尾：
 == ALL HEAT CONTROL TESTS PASSED ==
 == ALL NTC TESTS PASSED ==
 == ALL AT TESTS PASSED ==
+== ALL BYTE RING TESTS PASSED ==
+== ALL FRAMER TESTS PASSED ==
 === 全部主机测试通过 ===
 ```
 
-## 五个套件
+## 七个套件
 
 ### 1. 日志模块（`log_test.c`）
 
@@ -97,6 +99,58 @@ Windows（Git Bash）同样可用。期望输出末尾：
 | `QM+00X` 尾部多余字符 | `AT_CMD_UNKNOWN` |
 | `TS+011` 过长 / `TS+0A` 非数字 / `TS+` 过短 | `AT_CMD_UNKNOWN` |
 | `AB+00` 未知命令 | `AT_CMD_UNKNOWN` |
+
+### 6. 字节环（`byte_ring_test.c`）
+
+`components/ringbuf/byte_ring` 是单生产者/单消费者字节环（零 HAL、零 RTOS），
+`byte_ring_test.c` 按用例编号覆盖：
+
+| # | 场景 | 断言 |
+|---|------|------|
+| 1 | 基本写读 + 回绕 | `used/free` 正确，分段读内容为 `"abc"`、`"defgh"` |
+| 2 | 顺序保持 | 连续写读 12 字节逐字节一致 |
+| 3 | 满时整段拒绝 | 写入失败，`dropped_bytes==3`、`drop_events==1`，环内 `"12345678"` 完整 |
+| 3b | 剩余空间不足（非空） | 同样整段拒绝，`used` 不变、`dropped_bytes==3` |
+| 4 | 单调 `uint16_t` 索引回绕 | 读写 70000 字节仍正确，`dropped_bytes==0` |
+| 5 | 无效句柄与空参数防御 | NULL 环/存储、`size==0`、零长度读写、NULL 源/目的均安全无副作用 |
+| 6 | 单次写入量大于容量 | 空环整段拒绝，`dropped_bytes==9`、`drop_events==1` |
+| 7 | 非 2 的幂容量 | 读端跨末尾回绕读写正确 |
+
+### 7. BT401 成帧器（`bt401_framer_test.c`）
+
+`components/protocol/bt401_framer` 是 128 B 窗口的任务侧纯逻辑成帧器（零 HAL、
+零 RTOS）：首字节 `0x01`（`MODBUS_SLAVE_ADDR`，控制字符）进入 Modbus 候选
+（03/06 定长 8，10 为 `9+byte_count`，CRC16 低字节在前）；可打印 ASCII 进入 AT
+行候选（到 `\r\n` 成行，输出含尾部 CRLF）。
+
+| # | 场景 | 断言 |
+|---|------|------|
+| 1 | 单条 `"OK\r\n"` 一次 feed | 1 条 AT、len 4、内容相等、计数全 0 |
+| 2 | `"AT+TS\r\n"` 逐字节 feed | 前 6 字节不回调；最终 1 条 AT、len 7 |
+| 3 | `"OK\r\nTS+01\r\n"` 一次 feed | 2 条 AT 依次 `"OK\r\n"`、`"TS+01\r\n"` |
+| 4 | `RD`（8 B） | 1 条 MODBUS=RD，`bad_modbus==0` |
+| 5 | `WR`（13 B，`byte_count=4`） | 1 条 MODBUS=WR，计数全 0 |
+| 6 | `RD` + `"OK\r\n"` + `WR` 一次 feed | 依次 MODBUS、AT、MODBUS |
+| 7 | 同 #6 的 25 B 逐字节 feed | 3 条内容/顺序与 #6 完全一致 |
+| 8 | 先 `{0x00,0xFF,0xAA}` 再 `RD` | 1 条 MODBUS=RD，`noise_bytes==3` |
+| 9 | 坏 CRC 向量（改坏 RD 第 5 字节）后 `RD` | 仅 1 条 MODBUS=RD，`bad_modbus==1`，`noise_bytes==6` |
+| 10 | `{0x01,0x04,0x00,0x00}` 后 `"OK\r\n"` | 1 条 AT=`"OK\r\n"`，`bad_modbus==1`，`noise_bytes==3` |
+| 11 | `0x10` 的 `byte_count=0` / `0xFC` 后 `"OK\r\n"` | 均被拒绝（1 条 AT），`bad_modbus==1`、`noise_bytes==5` |
+| 12 | `{0x01,0x03,0x00}` → timeout(40) → timeout(60) → `"OK\r\n"` | 40 ms 不触发且窗口仍挂起；60 ms 放弃（`bad_modbus==1`）；AT 正常 |
+| 13 | `RD` 前半 t=0、后半 t=30、timeout(40) | 续传成 1 条 MODBUS=RD，未被超时丢弃 |
+| 14 | 130×`'A'` + `"OK\r\n"`（134 B）再 `"TS+01\r\n"` | 首次无回调、`bad_at==1`；尾部残片不流成行；第二次仅 1 条 AT |
+| 15 | 先 `"\r\n"` 再 `"OK\r\n"` | 空行计 noise 不产生空帧；最终仅 1 条 AT=`"OK\r\n"` |
+| 16 | 20×`RD` 共 160 B 一次 feed（>128 B 窗口） | 20 条 MODBUS 均等于 RD，分块循环与窗口回压正确 |
+
+补充边界用例（E1–E7，不替代 #1–#16）：空参数/`len==0` 不刷新时标；32 位毫秒
+回绕的 `timeout` 差值比较；`idle_ms==0` 不触发超时；`at_overflow` 期间窗口末尾
+`\r` 保留与后随非 `\n` 继续丢弃；`0x10` 的 `byte_count=119`（L=128）合法与
+`byte_count=128`（L=137>128）拒绝；满窗口 128 B AT 行（126 可打印 + CRLF）成行；
+满窗口 127 可打印 + `\r` 触发溢出并保留 `\r` 配对后续 `\n`。
+
+**关键点**：`bad_modbus` 只对顶层失败候选计数（裁定 R2-1）——失败候选跨度内
+嵌套出现的 `0x01` 仍按 `i++` 滑窗重扫、可正常输出合法帧，但不重复累加
+`bad_modbus`；该抑制变量是扫描 pass 内的局部量，不进入结构体。
 
 ## 桩说明
 

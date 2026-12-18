@@ -13,6 +13,7 @@
 #include "log.h"
 #include "app_handles.h"
 #include "bsp_bt401.h"
+#include "bt401_framer.h"
 #include "at_parser.h"
 #include "bsp_led.h"
 
@@ -28,10 +29,13 @@
 /* 无帧时的等待上限：给喂狗留出节拍，也让统计日志有机会输出 */
 #define BLE_RX_WAIT_MS 1000U
 
+/* Modbus 候选半帧空闲超过该值即放弃，避免吞掉随后到达的 AT 行；字节时间 87 µs@115200 */
+#define BT401_RX_IDLE_TIMEOUT_MS 50U
+
 /* 帧统计仅用于周期性诊断日志；日志关闭时整块剔除，避免只写不读的死变量 */
 #if LOG_IS_ENABLED
 typedef struct {
-    uint32_t total, modbus, at, unknown;
+    uint32_t total, modbus, at;
 } frame_stats_t;
 
 static frame_stats_t s_stats;
@@ -44,53 +48,48 @@ void ble_service_set_frame_handler(ble_frame_cb_t cb) {
 }
 
 /* ---- 静态资源 ---- */
+static bt401_framer_t s_framer;
+static uint8_t s_rx_chunk[64];
 static StaticTask_t s_ble_tcb;
 static StackType_t s_ble_stack[TASK_BLE_STACK / sizeof(StackType_t)];
+
+static void on_framer_frame(void* ctx, bt401_frame_type_t type, const uint8_t* data, uint16_t len) {
+    (void)ctx;
+    bool is_modbus = (type == BT401_FRAME_MODBUS);
+#if LOG_IS_ENABLED
+    s_stats.total++;
+    if (is_modbus) {
+        s_stats.modbus++;
+    } else {
+        s_stats.at++;
+    }
+#endif
+    if (s_frame_cb) {
+        s_frame_cb(data, len, is_modbus);
+    }
+}
 
 /* ---- BLE帧处理任务 ---- */
 static void ble_task(void* arg) {
     (void)arg;
-    /* 130B 的帧对象移出任务栈：栈上再叠加协议层缓冲会溢出 512B */
-    static bsp_bt401_frame_t f;
-
+    bt401_framer_init(&s_framer);
     bt_start();
-
     for (;;) {
 #ifdef HAL_IWDG_MODULE_ENABLED
         HAL_IWDG_Refresh(&hiwdg);
 #endif
-        /* 信号量驱动：有帧立即处理，无帧阻塞休眠。
-         * 原 osDelay(20) 轮询会引入 0~20ms 随机响应延迟，且空转耗 CPU。 */
-        if (!bsp_bt401_wait_frame(BLE_RX_WAIT_MS)) {
-            continue;
-        }
-
-        while (bsp_bt401_get_frame(&f) == BSP_OK) {
-            bool is_modbus =
-                (f.len >= 5 && f.data[0] == 0x01 && (f.data[1] == 0x03 || f.data[1] == 0x06 || f.data[1] == 0x10));
-            bool is_at = (!is_modbus && f.len >= 2 && f.data[f.len - 2] == '\r' && f.data[f.len - 1] == '\n');
-
-#if LOG_IS_ENABLED
-            s_stats.total++;
-            if (is_modbus) {
-                s_stats.modbus++;
-            } else if (is_at) {
-                s_stats.at++;
-            } else {
-                s_stats.unknown++;
+        if (bsp_bt401_wait_data(BLE_RX_WAIT_MS)) {
+            uint16_t n;
+            while ((n = bsp_bt401_read_bytes(s_rx_chunk, (uint16_t)sizeof(s_rx_chunk))) > 0) {
+                bt401_framer_feed(&s_framer, s_rx_chunk, n, osKernelGetTickCount(), on_framer_frame, NULL);
             }
-#endif
-
-            if (s_frame_cb && (is_modbus || is_at)) {
-                s_frame_cb(f.data, f.len, is_modbus);
-            }
-            f.len = 0;
         }
-
+        bt401_framer_timeout(&s_framer, osKernelGetTickCount(), BT401_RX_IDLE_TIMEOUT_MS, on_framer_frame, NULL);
 #if LOG_IS_ENABLED
         if ((s_stats.total % 60000) == 59999) {
+            uint32_t unknown = s_framer.noise_bytes + s_framer.bad_at + s_framer.bad_modbus;
             LOG_PRINTF("BLE: F=%lu M=%lu A=%lu U=%lu Ov=%lu Dp=%lu Free=%u\r\n", s_stats.total, s_stats.modbus,
-                       s_stats.at, s_stats.unknown, bsp_bt401_get_overrun(), bsp_bt401_get_tx_drop(),
+                       s_stats.at, unknown, bsp_bt401_get_overrun(), bsp_bt401_get_tx_drop(),
                        osThreadGetStackSpace(osThreadGetId()));
         }
 #endif
