@@ -22,7 +22,8 @@ typedef enum {
 /** 按键事件回调，在 key_scan 任务上下文执行，不得长时间阻塞 */
 typedef void (*key_event_cb_t)(uint8_t key_id, key_event_t event);
 
-void key_service_init(void);
+bool key_service_init(void);
+bool key_service_start(void);
 
 /** 注册回调；单订阅者，重复注册会覆盖 */
 void key_service_set_handler(key_event_cb_t cb);

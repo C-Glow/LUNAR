@@ -56,6 +56,7 @@ extern uint32_t SystemCoreClock;
 #endif /* CMSIS_device_header */
 
 #define configUSE_PREEMPTION                    1
+#define configCHECK_FOR_STACK_OVERFLOW          2
 #define configSUPPORT_STATIC_ALLOCATION         1
 #define configSUPPORT_DYNAMIC_ALLOCATION        1
 #define configUSE_IDLE_HOOK                     0
@@ -72,10 +73,12 @@ extern uint32_t SystemCoreClock;
  * 原 8192B → 1024B，回收 7KB RAM。 */
 #define configTOTAL_HEAP_SIZE                   ((size_t) 1024)
 #define configMAX_TASK_NAME_LEN                 (16)
-#define configUSE_TRACE_FACILITY                1
+/* 工程不使用 osThreadEnumerate；显式裁剪该 API 后 CMSIS 封装才允许关闭 TRACE_FACILITY */
+#define configUSE_OS2_THREAD_ENUMERATE          0
+#define configUSE_TRACE_FACILITY                0
 #define configUSE_16_BIT_TICKS                  0
 #define configUSE_MUTEXES                       1
-#define configQUEUE_REGISTRY_SIZE               8
+#define configQUEUE_REGISTRY_SIZE               0
 #define configUSE_RECURSIVE_MUTEXES             1
 #define configUSE_COUNTING_SEMAPHORES           1
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION 0

@@ -88,6 +88,7 @@ set(PROJECT_SOURCES
     # Core utilities 见下方 LOG_SOURCES（受 ENABLE_LOG 控制）
 
     # Service sources
+    app/app_event.c
     app/service/key_service.c
     app/service/heat_control.c
     app/service/heat_indicator.c

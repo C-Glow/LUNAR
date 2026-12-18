@@ -86,6 +86,9 @@ static void apply_cmd(const heat_cmd_t* cmd, heat_output_t* out) {
                 out->buzzer_beep = false;
             }
         } else {
+            if (s_ctl.fault_active) {
+                break; /* 故障锁存期间禁止重新启动，须先 CLEAR_FAULT */
+            }
             if (s_ctl.status != HEAT_STATUS_RUNNING) {
                 s_ctl.status = HEAT_STATUS_RUNNING;
                 /* 若有定时，从设置值重新计时 */
@@ -150,6 +153,10 @@ static void apply_cmd(const heat_cmd_t* cmd, heat_output_t* out) {
         s_ctl.ntc_fail_count = 0;
         break;
 
+    case HEAT_CMD_BEEP:
+        out->buzzer_beep = true;
+        break;
+
     default:
         break;
     }
@@ -168,13 +175,14 @@ void heat_control_init(const heat_control_cfg_t* cfg) {
         s_ctl.cfg.pid_deadband       = 1.0f;
         s_ctl.cfg.pid_out_min        = 0;
         s_ctl.cfg.pid_out_max        = 100;
-        s_ctl.cfg.pid_integral_limit = 30.0f;
+        s_ctl.cfg.pid_integral_limit = 60.0f;
         s_ctl.cfg.pid_d_filter       = 0.1f;
         s_ctl.cfg.max_timer_min      = 720;
         s_ctl.cfg.ntc_fail_threshold = 3;
         s_ctl.cfg.level_temp[0]      = 35.0f;
         s_ctl.cfg.level_temp[1]      = 45.0f;
         s_ctl.cfg.level_temp[2]      = 55.0f;
+        s_ctl.cfg.max_temp_c         = 70.0f;
     }
 
     s_ctl.status    = HEAT_STATUS_STOP;
@@ -220,6 +228,15 @@ bool heat_control_step(uint32_t ms_since_last, float temperature_c, bool temp_va
     heat_cmd_t cmd;
     while (queue_pop(&cmd)) {
         apply_cmd(&cmd, &o);
+    }
+    if (temp_valid) {
+        s_ctl.ntc_fail_count = 0;
+    }
+
+    /* 独立过温保护：不依赖档位/PID/定时状态，超限立即锁存停机 */
+    if (temp_valid && temperature_c > s_ctl.cfg.max_temp_c) {
+        s_ctl.fault_active = true;
+        stop_locked();
     }
 
     /* 2. 决定功率输出 */

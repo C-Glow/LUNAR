@@ -107,16 +107,18 @@ static void key_scan_task(void* arg) {
 static StaticTask_t s_key_tcb;
 static StackType_t s_key_stack[TASK_KEY_STACK / sizeof(StackType_t)];
 
-/* 初始化 */
-void key_service_init(void) {
+/* 初始化硬件与静态资源；任务创建拆到 key_service_start，便于先注册回调再启动 */
+bool key_service_init(void) {
     bsp_key_config_t cfg = {
         .rows      = key_rows,
         .row_count = BSP_ARRAY_SIZE(key_rows),
         .power_pin = &power_pin,
         .row_port  = GPIOB,
     };
-    bsp_key_init(&cfg);
+    return bsp_key_init(&cfg) == BSP_OK;
+}
 
+bool key_service_start(void) {
     const osThreadAttr_t attr = {
         .name       = TASK_KEY_NAME,
         .cb_mem     = &s_key_tcb,
@@ -125,5 +127,5 @@ void key_service_init(void) {
         .stack_size = sizeof(s_key_stack),
         .priority   = (osPriority_t)TASK_KEY_PRIORITY,
     };
-    (void)osThreadNew(key_scan_task, NULL, &attr);
+    return osThreadNew(key_scan_task, NULL, &attr) != NULL;
 }

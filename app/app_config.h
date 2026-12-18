@@ -28,22 +28,29 @@ extern "C" {
 #define TASK_PRIO_BLE 5
 
 #define TASK_BLE_NAME "ble_task"
-/* 需容纳协议响应缓冲与日志格式化的 128B 栈缓冲 */
-#define TASK_BLE_STACK 640
+/* 栈大小按 -fstack-usage 与真机高水位实测预留 ≥25% 余量，改动前重跑栈分析 */
+#define TASK_BLE_STACK 1024
 #define TASK_BLE_PRIORITY TASK_PRIO_BLE
 
 #define TASK_HEAT_NAME "heat_task"
-#define TASK_HEAT_STACK 512
+#define TASK_HEAT_STACK 1024
 #define TASK_HEAT_PRIORITY TASK_PRIO_HEAT
 
 #define TASK_KEY_NAME "key_scan"
-#define TASK_KEY_STACK 256
+#define TASK_KEY_STACK 512
 #define TASK_KEY_PRIORITY TASK_PRIO_KEY
+
+#define TASK_APP_EVENT_NAME "app_evt"
+#define TASK_APP_EVENT_STACK 512
+#define TASK_APP_EVENT_PRIORITY TASK_PRIO_EVT
+#define APP_EVENT_QUEUE_LEN 8
 
 /* 加热控制 */
 #define HEAT_CONTROL_PERIOD_MS 500
 #define HEAT_MAX_TIMER_MIN 720
 #define HEAT_NTC_FAIL_THRESHOLD 3
+/* 故障锁存后需连续有效读数次数才自动请求解除 */
+#define HEAT_NTC_RECOVER_COUNT 5
 #define HEAT_BUZZER_BEEP_COUNT 5
 #define HEAT_MUTEX_TIMEOUT_MS 50
 #define HEAT_QUEUE_LEN 5
@@ -55,8 +62,11 @@ extern "C" {
 #define HEAT_PID_DEADBAND 1.0f
 #define HEAT_PID_OUT_MIN 0
 #define HEAT_PID_OUT_MAX 100
-#define HEAT_PID_INTEGRAL_LIMIT 30.0f
+#define HEAT_PID_INTEGRAL_LIMIT 60.0f
 #define HEAT_PID_D_FILTER 0.1f
+/* 独立过温保护：超过绝对上限立即锁存停机，冷却到上限以下回差才允许自动解除 */
+#define HEAT_MAX_TEMP_C 70.0f
+#define HEAT_OVER_TEMP_HYST_C 5.0f
 
 /* 按键 */
 #define KEY_SCAN_INTERVAL_MS 20

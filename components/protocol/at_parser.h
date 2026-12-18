@@ -1,6 +1,6 @@
 /**
  * @file at_process.h
- * @brief AT命令解析器（前缀匹配 + 状态机）
+ * @brief AT命令解析器（精确匹配）
  * @version 2.0
  */
 

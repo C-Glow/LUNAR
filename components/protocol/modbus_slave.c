@@ -22,6 +22,7 @@
 #define MODBUS_EXCEPTION_ILLEGAL_FUNCTION 0x01
 #define MODBUS_EXCEPTION_ILLEGAL_ADDRESS 0x02
 #define MODBUS_EXCEPTION_ILLEGAL_VALUE 0x03
+#define MODBUS_EXCEPTION_SLAVE_DEVICE_FAILURE 0x04
 
 #define MIN_FRAME_LEN 4
 #define READ_FRAME_MIN_LEN 8
@@ -90,7 +91,7 @@ static ProtocolResult internal_register_write(RegisterID reg, uint16_t value);
 #define REG_UNLOCK() (osMutexRelease(g_reg_mutex))
 
 /** 初始化协议模块，使用前调用一次 */
-void protocol_init(void) {
+bool protocol_init(void) {
     if (g_reg_mutex == NULL) {
         /* 递归锁：回调在持锁上下文中执行，误调 register_read 也不会自锁 */
         const osMutexAttr_t attr = {
@@ -101,6 +102,7 @@ void protocol_init(void) {
         };
         g_reg_mutex = osMutexNew(&attr);
     }
+    return g_reg_mutex != NULL;
 }
 
 /** 检查寄存器ID是否有效 */
@@ -156,13 +158,13 @@ static bool process_utc_timestamp(uint16_t start_reg, uint16_t reg_num, const ui
         uint16_t low_val  = (write_buf[2] << 8) | write_buf[3];
         uint32_t utc_full = ((uint32_t)high_val << 16) | low_val;
 
+        /* 先落 RTC，成功后才更新寄存器缓存；无注入端口时视为成功，便于协议层单测 */
+        if (g_rtc_set_fn && !g_rtc_set_fn(utc_full)) {
+            return false;
+        }
         g_registers[REG_UTC_TIMESTAMP_HIGH] = high_val;
         g_registers[REG_UTC_TIMESTAMP_LOW]  = low_val;
-
-        /* 无注入端口时视为成功，便于协议层单测 */
-        if (!g_rtc_set_fn || g_rtc_set_fn(utc_full)) {
-            return true;
-        }
+        return true;
     }
     return false;
 }
@@ -193,11 +195,11 @@ static ProtocolResult internal_register_write(RegisterID reg, uint16_t value) {
         return PROTOCOL_ERR_INVALID_VALUE;
 
     default:
-        g_registers[reg] = value;
-
-        if (g_write_callback != NULL) {
-            g_write_callback(reg, value);
+        if (g_write_callback != NULL && !g_write_callback(reg, value)) {
+            REG_UNLOCK();
+            return PROTOCOL_ERR_DEVICE_FAILURE;
         }
+        g_registers[reg] = value;
         break;
     }
 
@@ -275,6 +277,9 @@ static ProtocolResult handle_write_registers(uint8_t slave_addr, uint16_t start,
 
         /* UTC 由组合逻辑验证 */
         if (reg == REG_UTC_TIMESTAMP_HIGH || reg == REG_UTC_TIMESTAMP_LOW) {
+            if (!(start == REG_UTC_TIMESTAMP_HIGH && count >= 2)) {
+                return PROTOCOL_ERR_INVALID_VALUE;  // UTC 只能从高位起成对写
+            }
             bytes_processed += 2;
             continue;
         }
@@ -297,12 +302,7 @@ static ProtocolResult handle_write_registers(uint8_t slave_addr, uint16_t start,
         return PROTOCOL_ERR_BUSY;
     }
 
-    /* 仅当写入范围覆盖完整 UTC 高低字对时才处理 */
-    if (start <= REG_UTC_TIMESTAMP_HIGH && (uint32_t)start + count > (uint32_t)REG_UTC_TIMESTAMP_LOW) {
-        if (start != REG_UTC_TIMESTAMP_HIGH) {
-            REG_UNLOCK();
-            return PROTOCOL_ERR_INVALID_VALUE;  // 不允许只写 UTC 低位
-        }
+    if (start == REG_UTC_TIMESTAMP_HIGH && count >= 2) {
         if (!process_utc_timestamp(start, count, data)) {
             REG_UNLOCK();
             return PROTOCOL_ERR_INVALID_VALUE;
@@ -321,27 +321,14 @@ static ProtocolResult handle_write_registers(uint8_t slave_addr, uint16_t start,
         uint16_t value = (data[bytes_processed] << 8) | data[bytes_processed + 1];
         bytes_processed += 2;
 
+        if (g_write_callback != NULL && !g_write_callback(reg, value)) {
+            REG_UNLOCK();
+            return PROTOCOL_ERR_DEVICE_FAILURE;
+        }
         g_registers[reg] = value;
     }
 
     REG_UNLOCK();
-
-    /* 阶段 3：通知应用层，不持锁 */
-    bytes_processed = 0;
-    for (uint16_t i = 0; i < count; i++) {
-        RegisterID reg = start + i;
-        if (reg == REG_UTC_TIMESTAMP_HIGH || reg == REG_UTC_TIMESTAMP_LOW) {
-            bytes_processed += 2;
-            continue;
-        }
-
-        uint16_t value = (data[bytes_processed] << 8) | data[bytes_processed + 1];
-        bytes_processed += 2;
-
-        if (g_write_callback != NULL) {
-            g_write_callback(reg, value);
-        }
-    }
 
     build_success_response(slave_addr, MODBUS_FUNC_WRITE_MULTIPLE, NULL, 0, response, resp_len);
     return PROTOCOL_SUCCESS;
@@ -431,7 +418,7 @@ ProtocolResult protocol_process_frame(const uint8_t* data, uint16_t len, uint8_t
 
     switch (func_code) {
     case MODBUS_FUNC_READ_HOLDING: {
-        if (len < READ_FRAME_MIN_LEN) {
+        if (len != READ_FRAME_MIN_LEN) {
             result = PROTOCOL_ERR_INVALID_FRAME;
             break;
         }
@@ -453,7 +440,7 @@ ProtocolResult protocol_process_frame(const uint8_t* data, uint16_t len, uint8_t
         uint16_t reg_count = (data[4] << 8) | data[5];
         uint8_t byte_count = data[6];
 
-        if ((7 + byte_count) > len) {
+        if ((uint16_t)len != (uint16_t)(9U + byte_count)) {
             result = PROTOCOL_ERR_INVALID_FRAME;
             break;
         }
@@ -494,6 +481,9 @@ ProtocolResult protocol_process_frame(const uint8_t* data, uint16_t len, uint8_t
             break;
         case PROTOCOL_ERR_INVALID_VALUE:
             exception_code = MODBUS_EXCEPTION_ILLEGAL_VALUE;
+            break;
+        case PROTOCOL_ERR_DEVICE_FAILURE:
+            exception_code = MODBUS_EXCEPTION_SLAVE_DEVICE_FAILURE;
             break;
         case PROTOCOL_ERR_INVALID_FUNC:
         default:
@@ -558,11 +548,11 @@ ProtocolResult register_batch_write(RegisterID start_reg, const uint16_t* values
 
     for (uint8_t i = 0; i < count; i++) {
         RegisterID reg   = (RegisterID)(start_reg + i);
-        g_registers[reg] = values[i];
-
-        if (g_write_callback != NULL) {
-            g_write_callback(reg, values[i]);
+        if (g_write_callback != NULL && !g_write_callback(reg, values[i])) {
+            REG_UNLOCK();
+            return PROTOCOL_ERR_DEVICE_FAILURE;
         }
+        g_registers[reg] = values[i];
     }
 
     REG_UNLOCK();

@@ -9,13 +9,26 @@
 
 #if LOG_ENABLE
 
+#include "cmsis_os2.h"
+#include "FreeRTOS.h"
 #include <stddef.h>
 #include <stdio.h>
 
 static log_writer_t s_writer = NULL;
+static osMutexId_t s_fmt_mtx = NULL;
+static StaticSemaphore_t s_fmt_mtx_mem;
 
 void log_set_writer(log_writer_t writer) {
     s_writer = writer;
+    if (s_fmt_mtx == NULL) {
+        const osMutexAttr_t attr = {
+            .name      = "log_fmt",
+            .attr_bits = 0U,
+            .cb_mem    = &s_fmt_mtx_mem,
+            .cb_size   = sizeof(s_fmt_mtx_mem),
+        };
+        s_fmt_mtx = osMutexNew(&attr);
+    }
 }
 
 int log_printf(const char* fmt, ...) {
@@ -27,7 +40,13 @@ int log_printf(const char* fmt, ...) {
     char buf[128];
     va_list args;
     va_start(args, fmt);
+    if (s_fmt_mtx != NULL) {
+        (void)osMutexAcquire(s_fmt_mtx, osWaitForever);
+    }
     int len = vsnprintf(buf, sizeof(buf), fmt, args);
+    if (s_fmt_mtx != NULL) {
+        (void)osMutexRelease(s_fmt_mtx);
+    }
     va_end(args);
 
     if (len < 0) {
@@ -37,7 +56,8 @@ int log_printf(const char* fmt, ...) {
         len = (int)sizeof(buf) - 1;
     }
 
-    return s_writer("%s", buf);
+    s_writer(buf, (uint32_t)len);
+    return len;
 }
 
 #endif /* LOG_ENABLE */

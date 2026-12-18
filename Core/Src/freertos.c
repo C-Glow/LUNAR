@@ -49,10 +49,15 @@
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t         defaultTaskHandle;
+static StaticTask_t  defaultTaskTCB;
+static StackType_t   defaultTaskStack[128];
 const osThreadAttr_t defaultTask_attributes = {
     .name = "defaultTask",
-    /* 只执行一次 task_init()（内部只创建任务/注册回调），256B 足够 */
-    .stack_size = 128 * 2,
+    /* 只执行一次 task_init()（内部初始化 BSP/服务并创建任务），按栈分析预留 */
+    .cb_mem = &defaultTaskTCB,
+    .cb_size = sizeof(defaultTaskTCB),
+    .stack_mem = defaultTaskStack,
+    .stack_size = sizeof(defaultTaskStack),
     /* osPriorityNormal=24 会被当作 FreeRTOS 优先级直接使用，超出 configMAX_PRIORITIES(8) */
     .priority = (osPriority_t) 1,
 };
@@ -128,5 +133,12 @@ void StartDefaultTask(void *argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, signed char* pcTaskName) {
+    (void)xTask;
+    (void)pcTaskName;
+    taskDISABLE_INTERRUPTS();
+    for (;;) {
+    }
+}
 
 /* USER CODE END Application */

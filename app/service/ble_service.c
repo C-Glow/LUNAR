@@ -98,35 +98,28 @@ static void ble_task(void* arg) {
 }
 
 /* AT 命令执行（原在 at_parser.c，含硬件操作，属 BSP 职责，不应留在 protocol 层） */
-static bool s_at_blink = false;
 
 void ble_handle_at_frame(const uint8_t* data, uint16_t len) {
     if (!data || len < 4) {
         return;
     }
-    /* 去掉尾部 
-
- 后交给纯解析器 */
+    /* 去掉尾部 \r\n 后交给纯解析器 */
     at_parse_result_t r = at_parse_frame(data, (uint16_t)(len - 2));
 
     switch (r.cmd) {
     case AT_CMD_QM_OFF:
         bsp_led_set_mode(BSP_LED_BT, BSP_LED_MODE_OFF, 0);
         bsp_led_set_mode(BSP_LED_MUSIC, BSP_LED_MODE_OFF, 0);
-        s_at_blink = false;
         break;
     case AT_CMD_QM_MUSIC:
         bsp_led_set_mode(BSP_LED_MUSIC, BSP_LED_MODE_ON, 0);
         bsp_led_set_mode(BSP_LED_BT, BSP_LED_MODE_OFF, 0);
-        s_at_blink = false;
         break;
     case AT_CMD_TS_BLINK:
         bsp_led_set_mode(BSP_LED_BT, BSP_LED_MODE_BLINK, 500);
-        s_at_blink = true;
         break;
     case AT_CMD_TS_ON:
         bsp_led_set_mode(BSP_LED_BT, BSP_LED_MODE_ON, 0);
-        s_at_blink = false;
         break;
     default:
         break;
@@ -134,47 +127,55 @@ void ble_handle_at_frame(const uint8_t* data, uint16_t len) {
 }
 
 /* ---- AT命令接口 ---- */
+/* 固定命令直接用静态字面量发送，避免在按键等小栈任务上叠加格式化缓冲 */
+static void ble_send_text(const char* s) {
+    (void)bsp_bt401_send((const uint8_t*)s, (uint16_t)strlen(s));
+}
+
 void bt_start(void) {
-    bsp_bt401_printf("AT+BD%s\r\n", AT_BT_NAME);
+    ble_send_text("AT+BD" AT_BT_NAME "\r\n");
     osDelay(100);
-    bsp_bt401_printf("AT+BM%s\r\n", AT_BLE_NAME);
+    ble_send_text("AT+BM" AT_BLE_NAME "\r\n");
     osDelay(100);
-    bsp_bt401_printf("AT+CG01\r\n");
+    ble_send_text("AT+CG01\r\n");
     osDelay(50);
-    bsp_bt401_printf("AT+CK00\r\n");
+    ble_send_text("AT+CK00\r\n");
     osDelay(50);
-    bsp_bt401_printf("AT+B200\r\n");
+    ble_send_text("AT+B200\r\n");
     osDelay(50);
-    bsp_bt401_printf("AT+CR00\r\n");
+    ble_send_text("AT+CR00\r\n");
     osDelay(50);
-    bsp_bt401_printf("AT+CN00\r\n");
+    ble_send_text("AT+CN00\r\n");
     osDelay(50);
     ble_mode(BT_MODE_BT);
     osDelay(50);
 }
 
 void music_switch(void) {
-    bsp_bt401_printf("AT+CB\r\n");
+    ble_send_text("AT+CB\r\n");
 }
 void music_next(void) {
-    bsp_bt401_printf("AT+CC\r\n");
+    ble_send_text("AT+CC\r\n");
 }
 void music_prev(void) {
-    bsp_bt401_printf("AT+CD\r\n");
+    ble_send_text("AT+CD\r\n");
 }
 
 void music_volume_control(volume_dir_t dir) {
     if (dir == VOL_DIR_UP) {
-        bsp_bt401_printf("AT+CE\r\n");
+        ble_send_text("AT+CE\r\n");
     }
     if (dir == VOL_DIR_DOWN) {
-        bsp_bt401_printf("AT+CF\r\n");
+        ble_send_text("AT+CF\r\n");
     }
 }
 
 void music_volume_set(uint8_t vol) {
     if (vol <= 30) {
-        bsp_bt401_printf("AT+CA%02d\r\n", vol);
+        char cmd[] = "AT+CA00\r\n";
+        cmd[5]        = (char)('0' + vol / 10U);
+        cmd[6]        = (char)('0' + vol % 10U);
+        ble_send_text(cmd);
     }
 }
 
@@ -197,17 +198,17 @@ void ble_mode(bt_mode_t mode) {
     default:
         return;
     }
-    bsp_bt401_printf(c);
+    ble_send_text(c);
 }
 
 void ble_query(void) {
-    bsp_bt401_printf("AT+QM?\r\n");
+    ble_send_text("AT+QM?\r\n");
     osDelay(50);
-    bsp_bt401_printf("AT+TS\r\n");
+    ble_send_text("AT+TS\r\n");
     osDelay(50);
 }
 
-void ble_service_init(void) {
+bool ble_service_start(void) {
     const osThreadAttr_t attr = {
         .name       = TASK_BLE_NAME,
         .cb_mem     = &s_ble_tcb,
@@ -216,5 +217,5 @@ void ble_service_init(void) {
         .stack_size = sizeof(s_ble_stack),
         .priority   = (osPriority_t)TASK_BLE_PRIORITY,
     };
-    (void)osThreadNew(ble_task, NULL, &attr);
+    return osThreadNew(ble_task, NULL, &attr) != NULL;
 }

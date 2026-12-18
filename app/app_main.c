@@ -4,16 +4,12 @@
  */
 
 #include "app_config.h"
+#include "app_event.h"
 #include "log.h"
 #include "app_handles.h"
 #include "gpio.h"
 
 #include <string.h>
-
-#if LOG_IS_ENABLED
-#include <stdarg.h>
-#include <stdio.h>
-#endif
 
 /* BSP */
 #include "bsp_bt401.h"
@@ -36,19 +32,10 @@
 
 /* 日志唯一出口；日志关闭时整段不参与编译 */
 #if LOG_IS_ENABLED
-static int log_writer_to_bt401(const char* fmt, ...) {
-    char buf[128];
-    va_list args;
-    va_start(args, fmt);
-    int len = vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-    if (len < 0) {
-        return -1;
+static void log_writer_to_bt401(const char* buf, uint32_t len) {
+    if (buf && len) {
+        (void)bsp_bt401_send((const uint8_t*)buf, (uint16_t)len);
     }
-    if ((size_t)len >= sizeof(buf)) {
-        len = (int)sizeof(buf) - 1;
-    }
-    return (bsp_bt401_send((const uint8_t*)buf, (uint16_t)len) == BSP_OK) ? len : 0;
 }
 #endif /* LOG_IS_ENABLED */
 
@@ -204,24 +191,21 @@ static bool port_rtc_set_utc(uint32_t utc) {
 /* 前向声明：Modbus 关机命令会调用 */
 static void do_power_off(void);
 
-static void on_reg_write(RegisterID reg, uint16_t value) {
+static bool on_reg_write(RegisterID reg, uint16_t value) {
     switch (reg) {
     case REG_HEATING_STATUS:
-        heat_status_set(value ? HEAT_STATUS_RUNNING : HEAT_STATUS_STOP);
-        break;
+        return heat_status_set(value ? HEAT_STATUS_RUNNING : HEAT_STATUS_STOP);
     case REG_HEATING_LEVEL:
-        heat_level_set((HeatLevel)value);
-        break;
+        return heat_level_set((HeatLevel)value);
     case REG_HEATING_TIMER:
-        heat_timer_set(value);
-        break;
+        return heat_timer_set(value);
     case REG_POWER_SWITCH:
         if (value) {
             do_power_off();
         }
-        break;
+        return true;
     default:
-        break;
+        return true;
     }
 }
 
@@ -258,35 +242,40 @@ static void on_heat_state(HeatStatus status) {
 #if LOG_IS_ENABLED
     LOG_PRINTF("EVT: heating status -> %d\r\n", (int)status);
 #else
-    (void)status; /* 日志关闭时该参数仅用于协议上传，无需读取 */
+    (void)status;
 #endif
-
-    protocol_upload_heating_status();
 }
 
 void task_init(void) {
     /* 外设初始化失败则不进入工作状态：保持蓝灯常亮，不创建任务 */
     if (!bsp_all_init()) {
-        /* 蓝灯保持常亮作为故障指示 */
         bsp_led_set_mode(BSP_LED_B, BSP_LED_MODE_ON, 0);
         return;
     }
     LOG_SET_WRITER(log_writer_to_bt401);
 
-    /* 初始化服务层 */
-    key_service_init();
-    heat_task_init();
-    ble_service_init();
+    /* 先初始化资源与协议锁，再注册回调，最后创建任务，避免任务先运行读到未就绪状态 */
+    if (!protocol_init() || !key_service_init() || !heat_task_init()) {
+        bsp_led_set_mode(BSP_LED_B, BSP_LED_MODE_ON, 0);
+        return;
+    }
+    if (!app_event_init(on_key_event)) {
+        bsp_led_set_mode(BSP_LED_B, BSP_LED_MODE_ON, 0);
+        return;
+    }
 
-    /* 注册层间回调（app_main 是本工程唯一的跨层编排点） */
-    key_service_set_handler(on_key_event);
+    key_service_set_handler(app_event_post_key);
     ble_service_set_frame_handler(on_ble_frame);
     heat_service_set_state_handler(on_heat_state);
     heat_service_set_upload_handler(on_heat_upload);
-    protocol_init();
     /* 依赖注入：把硬件能力交给协议层，而非让协议层直接调 BSP */
     protocol_set_tx(port_bt401_tx);
     protocol_set_rtc_writer(port_rtc_set_utc);
     protocol_register_write_callback(on_reg_write);
     protocol_register_read_callback(on_reg_read);
+
+    if (!heat_task_start() || !app_event_start() || !key_service_start() || !ble_service_start()) {
+        bsp_led_set_mode(BSP_LED_B, BSP_LED_MODE_ON, 0);
+        return;
+    }
 }

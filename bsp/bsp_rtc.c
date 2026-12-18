@@ -9,6 +9,19 @@
 #define UNIX_EPOCH_OFFSET 946684800U
 #define BKP_INIT_REG RTC_BKP_DR1
 #define BKP_INIT_MAGIC 0x1234
+#define RTC_LSE_READY_TIMEOUT_MS 3000U
+#define RTC_LSI_READY_TIMEOUT_MS 100U
+#define RTC_FLAG_TIMEOUT_MS 100U
+
+static bool rtc_wait_set(volatile uint32_t* reg, uint32_t mask, uint32_t timeout_ms) {
+    uint32_t start = HAL_GetTick();
+    while ((*reg & mask) == 0U) {
+        if ((HAL_GetTick() - start) >= timeout_ms) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct bsp_rtc_s {
     RTC_HandleTypeDef* hrtc;
@@ -60,18 +73,22 @@ bsp_status_t bsp_rtc_init(const bsp_rtc_config_t* config) {
 
     if (HAL_RTCEx_BKUPRead(s_inst.hrtc, BKP_INIT_REG) != BKP_INIT_MAGIC) {
         __HAL_RCC_LSE_CONFIG(RCC_LSE_ON);
-        uint32_t timeout = 0xFFFF;
-        while (__HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) == RESET && timeout-- > 0) {
-            ;
+        uint32_t start = HAL_GetTick();
+        while (__HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) == RESET) {
+            if ((HAL_GetTick() - start) >= RTC_LSE_READY_TIMEOUT_MS) {
+                break;
+            }
         }
 
-        if (timeout == 0) {
+        if (__HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) == RESET) {
             __HAL_RCC_LSI_ENABLE();
-            timeout = 0xFFFF;
-            while (__HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY) == RESET && timeout-- > 0) {
-                ;
+            start = HAL_GetTick();
+            while (__HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY) == RESET) {
+                if ((HAL_GetTick() - start) >= RTC_LSI_READY_TIMEOUT_MS) {
+                    break;
+                }
             }
-            if (timeout == 0) {
+            if (__HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY) == RESET) {
                 return BSP_ERR_HW;
             }
             MODIFY_REG(RCC->BDCR, RCC_BDCR_RTCSEL, RCC_BDCR_RTCSEL_LSI);
@@ -81,21 +98,21 @@ bsp_status_t bsp_rtc_init(const bsp_rtc_config_t* config) {
 
         SET_BIT(RCC->BDCR, RCC_BDCR_RTCEN);
         CLEAR_BIT(RTC->CRL, RTC_CRL_RSF);
-        while (!(RTC->CRL & RTC_CRL_RSF)) {
-            ;
+        if (!rtc_wait_set(&RTC->CRL, RTC_CRL_RSF, RTC_FLAG_TIMEOUT_MS)) {
+            return BSP_ERR_HW;
         }
         SET_BIT(RTC->CRL, RTC_CRL_CNF);
         RTC->PRLH = 0;
         RTC->PRLL = __HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) ? 0x7FFF : 0x9C3F;
         CLEAR_BIT(RTC->CRL, RTC_CRL_CNF);
-        while (!(RTC->CRL & RTC_CRL_RTOFF)) {
-            ;
+        if (!rtc_wait_set(&RTC->CRL, RTC_CRL_RTOFF, RTC_FLAG_TIMEOUT_MS)) {
+            return BSP_ERR_HW;
         }
         HAL_RTCEx_BKUPWrite(s_inst.hrtc, BKP_INIT_REG, BKP_INIT_MAGIC);
     } else {
         CLEAR_BIT(RTC->CRL, RTC_CRL_RSF);
-        while (!(RTC->CRL & RTC_CRL_RSF)) {
-            ;
+        if (!rtc_wait_set(&RTC->CRL, RTC_CRL_RSF, RTC_FLAG_TIMEOUT_MS)) {
+            return BSP_ERR_HW;
         }
     }
 
@@ -142,10 +159,13 @@ uint32_t bsp_rtc_get_utc(void) {
         return 0;
     }
     uint32_t c1, c2;
-    do {
+    for (uint8_t i = 0; i < 3U; i++) {
         c1 = rtc_read_cnt();
         c2 = rtc_read_cnt();
-    } while (c1 != c2);
+        if (c1 == c2) {
+            break;
+        }
+    }
     return c1 + UNIX_EPOCH_OFFSET;
 }
 
@@ -155,13 +175,13 @@ bsp_status_t bsp_rtc_set_utc(uint32_t utc) {
     }
     uint32_t c = utc - UNIX_EPOCH_OFFSET;
     SET_BIT(RTC->CRL, RTC_CRL_CNF);
-    while (!(RTC->CRL & RTC_CRL_CNF)) {
-        ;
+    if (!rtc_wait_set(&RTC->CRL, RTC_CRL_CNF, RTC_FLAG_TIMEOUT_MS)) {
+        return BSP_ERR_TIMEOUT;
     }
     rtc_write_cnt(c);
     CLEAR_BIT(RTC->CRL, RTC_CRL_CNF);
-    while (!(RTC->CRL & RTC_CRL_RTOFF)) {
-        ;
+    if (!rtc_wait_set(&RTC->CRL, RTC_CRL_RTOFF, RTC_FLAG_TIMEOUT_MS)) {
+        return BSP_ERR_TIMEOUT;
     }
     return BSP_OK;
 }

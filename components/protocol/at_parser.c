@@ -1,6 +1,6 @@
 /**
  * @file at_process.c
- * @brief AT命令解析器（查表驱动 + 前缀匹配）
+ * @brief AT命令解析器（查表精确匹配 + TS+XX 严格格式）
  * @version 2.0
  */
 
@@ -26,21 +26,26 @@ static const at_cmd_entry_t at_cmd_table[] = {
 at_parse_result_t at_parse_frame(const uint8_t* data, uint16_t len) {
     at_parse_result_t result = {AT_CMD_NONE, (const char*)data, len};
 
-    if (!data || len < 4) {
+    if (!data) {
+        return result;
+    }
+    if (len < 4) {
+        result.cmd = AT_CMD_UNKNOWN;
         return result;
     }
 
     /* 查表匹配 */
     for (uint8_t i = 0; i < AT_CMD_TABLE_SIZE; i++) {
         size_t pat_len = strlen(at_cmd_table[i].pattern);
-        if (pat_len <= len && memcmp(data, at_cmd_table[i].pattern, pat_len) == 0) {
+        if (pat_len == len && memcmp(data, at_cmd_table[i].pattern, pat_len) == 0) {
             result.cmd = at_cmd_table[i].cmd;
             return result;
         }
     }
 
-    /* 前缀匹配 TS 系列（TS+XX → 蓝牙常亮） */
-    if (len >= 2 && data[0] == 'T' && data[1] == 'S') {
+    /* TS+XX → 蓝牙常亮：必须恰好 5 字节且后两位为 ASCII 数字（TS+00 已由表命中） */
+    if (len == 5 && data[0] == 'T' && data[1] == 'S' && data[2] == '+' &&
+        data[3] >= '0' && data[3] <= '9' && data[4] >= '0' && data[4] <= '9') {
         result.cmd = AT_CMD_TS_ON;
         return result;
     }

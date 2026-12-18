@@ -22,6 +22,16 @@ struct bsp_led_s {
 static struct bsp_led_s s_inst;
 static bool s_inited = false;
 
+/* LED 状态由多个任务并发更新（按键/协议/控制任务），用临界区串行化 */
+static uint32_t led_critical_enter(void) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    return primask;
+}
+static void led_critical_exit(uint32_t primask) {
+    __set_PRIMASK(primask);
+}
+
 static inline GPIO_PinState led_active_pin(uint8_t i, bool on) {
     return on ? s_inst.leds[i].hw.active_level :
                 (s_inst.leds[i].hw.active_level == GPIO_PIN_SET ? GPIO_PIN_RESET : GPIO_PIN_SET);
@@ -69,6 +79,7 @@ bsp_status_t bsp_led_set_mode(uint8_t index, bsp_led_mode_t mode, uint32_t inter
         return BSP_ERR_NOTINIT;
     }
 
+    uint32_t pm = led_critical_enter();
     s_inst.leds[index].mode    = mode;
     s_inst.leds[index].elapsed = 0;
 
@@ -84,11 +95,18 @@ bsp_status_t bsp_led_set_mode(uint8_t index, bsp_led_mode_t mode, uint32_t inter
         led_hw_write(index, false);
         break;
     }
+    led_critical_exit(pm);
     return BSP_OK;
 }
 
 bool bsp_led_is_on(uint8_t index) {
-    return (s_inited && index < BSP_LED_COUNT) ? s_inst.leds[index].state : false;
+    if (!s_inited || index >= BSP_LED_COUNT) {
+        return false;
+    }
+    uint32_t pm   = led_critical_enter();
+    bool state    = s_inst.leds[index].state;
+    led_critical_exit(pm);
+    return state;
 }
 
 void bsp_led_poll(uint32_t elapsed_ms) {
@@ -96,6 +114,7 @@ void bsp_led_poll(uint32_t elapsed_ms) {
         return;
     }
 
+    uint32_t pm = led_critical_enter();
     for (uint8_t i = 0; i < BSP_LED_COUNT; i++) {
         if (s_inst.leds[i].mode != BSP_LED_MODE_BLINK) {
             continue;
@@ -106,4 +125,5 @@ void bsp_led_poll(uint32_t elapsed_ms) {
             led_hw_write(i, !s_inst.leds[i].state);
         }
     }
+    led_critical_exit(pm);
 }

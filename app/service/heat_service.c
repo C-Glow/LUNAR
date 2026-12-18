@@ -24,13 +24,13 @@
 
 typedef struct {
     osMessageQueueId_t cmd_queue;
-    osTimerId_t tick_timer;   /* 1 秒节拍：递减剩余时间 */
     osMutexId_t mutex;
     heat_upload_cb_t upload_cb;
     heat_state_cb_t state_cb;
     bool hardware_on;         /* 当前硬件输出状态，用于避免重复调用 */
     uint8_t last_power;
     HeatStatus last_status;
+    uint32_t last_tick_ms;    /* 1 Hz 节拍基准，由控制任务自行推进 */
 } heat_runtime_t;
 
 static heat_runtime_t s_rt = {
@@ -44,16 +44,6 @@ static StackType_t s_task_stack[TASK_HEAT_STACK / sizeof(StackType_t)];
 static StaticQueue_t s_cmd_queue_cb;
 static uint8_t s_cmd_queue_buf[HEAT_QUEUE_LEN * sizeof(heat_cmd_t)];
 static StaticSemaphore_t s_mutex_cb;
-static StaticTimer_t s_tick_timer_cb;
-
-static void tick_timer_cb(void* arg) {
-    (void)arg;
-    if (!s_rt.cmd_queue) {
-        return;
-    }
-    heat_cmd_t cmd = {.type = HEAT_CMD_TICK_1S};
-    (void)osMessageQueuePut(s_rt.cmd_queue, &cmd, 0, 0);
-}
 
 static bool post_cmd(const heat_cmd_t* cmd) {
     if (!cmd || !s_rt.cmd_queue) {
@@ -116,6 +106,9 @@ static void heat_control_task(void* arg) {
     uint32_t period_ticks = CMSIS_TICKS(HEAT_CONTROL_PERIOD_MS);
     uint32_t last_wake    = osKernelGetTickCount();
     uint32_t last_ms      = 0;
+    uint8_t valid_after_fault = 0;
+    HeatStatus prev_status = HEAT_STATUS_STOP;
+    s_rt.last_tick_ms = osKernelGetTickCount();
 
     for (;;) {
         /* 1. 采样 */
@@ -134,11 +127,40 @@ static void heat_control_task(void* arg) {
             (void)post_cmd(&rc);
         }
 
+        /* 1 Hz 节拍在控制任务内按单调时钟推进，不依赖定时器回调并发投递 */
+        uint32_t now_ms = osKernelGetTickCount();
+        heat_state_t snap;
+        heat_control_snapshot(&snap);
+        if (snap.status == HEAT_STATUS_RUNNING) {
+            if (prev_status != HEAT_STATUS_RUNNING) {
+                s_rt.last_tick_ms = now_ms;
+            } else if ((uint32_t)(now_ms - s_rt.last_tick_ms) >= 1000U) {
+                s_rt.last_tick_ms += 1000U;
+                heat_cmd_t tc = {.type = HEAT_CMD_TICK_1S};
+                (void)post_cmd(&tc);
+            }
+        } else {
+            s_rt.last_tick_ms = now_ms;
+        }
+        prev_status = snap.status;
+
         /* 2. 消费指令并计算输出 */
         heat_output_t out;
         memset(&out, 0, sizeof(out));
         if (heat_control_step(last_ms, temp, temp_ok, &out)) {
             apply_output(&out);
+            if (out.fault_active) {
+                bool cool_enough = temp_ok && temp < (HEAT_MAX_TEMP_C - HEAT_OVER_TEMP_HYST_C);
+                if (cool_enough && ++valid_after_fault >= HEAT_NTC_RECOVER_COUNT) {
+                    valid_after_fault = 0;
+                    heat_cmd_t cc = {.type = HEAT_CMD_CLEAR_FAULT};
+                    (void)post_cmd(&cc);
+                } else if (!cool_enough) {
+                    valid_after_fault = 0;
+                }
+            } else {
+                valid_after_fault = 0;
+            }
         }
 
         /* 3. 日志（关闭时整段剔除） */
@@ -149,12 +171,7 @@ static void heat_control_task(void* arg) {
         }
 #endif
 
-        /* 4. 停机期间尝试解除故障锁存 */
-        if (ntc_fault) {
-            bsp_ntc_clear_fault();
-        }
-
-        /* 5. LED 闪烁 */
+        /* 4. LED 闪烁 */
         bsp_led_poll(HEAT_CONTROL_PERIOD_MS);
 
         last_wake += period_ticks;
@@ -184,24 +201,11 @@ static bool create_resources(void) {
     };
     s_rt.mutex = osMutexNew(&mattr);
 
-    const osTimerAttr_t tattr = {
-        .name    = "heat_tick",
-        .cb_mem  = &s_tick_timer_cb,
-        .cb_size = sizeof(s_tick_timer_cb),
-    };
-    s_rt.tick_timer = osTimerNew(tick_timer_cb, osTimerPeriodic, NULL, &tattr);
-
-    return (s_rt.mutex != NULL) && (s_rt.tick_timer != NULL);
+    return (s_rt.cmd_queue != NULL) && (s_rt.mutex != NULL);
 }
 
 static void destroy_resources(void) {
-    /* 静态对象不 Delete，仅停止并解绑 */
-    if (s_rt.tick_timer) {
-        if (osTimerIsRunning(s_rt.tick_timer)) {
-            osTimerStop(s_rt.tick_timer);
-        }
-        s_rt.tick_timer = NULL;
-    }
+    /* 静态对象不 Delete，仅解绑 */
     s_rt.cmd_queue = NULL;
     s_rt.mutex     = NULL;
 }
@@ -227,6 +231,7 @@ bool heat_task_init(void) {
     cfg.pid_out_max        = HEAT_PID_OUT_MAX;
     cfg.pid_integral_limit = HEAT_PID_INTEGRAL_LIMIT;
     cfg.pid_d_filter       = HEAT_PID_D_FILTER;
+    cfg.max_temp_c         = HEAT_MAX_TEMP_C;
     cfg.max_timer_min      = HEAT_MAX_TIMER_MIN;
     cfg.ntc_fail_threshold = HEAT_NTC_FAIL_THRESHOLD;
     cfg.level_temp[HEAT_LEVEL_1] = 35.0f;
@@ -234,6 +239,10 @@ bool heat_task_init(void) {
     cfg.level_temp[HEAT_LEVEL_3] = 55.0f;
     heat_control_init(&cfg);
 
+    return true;
+}
+
+bool heat_task_start(void) {
     const osThreadAttr_t attr = {
         .name       = TASK_HEAT_NAME,
         .cb_mem     = &s_task_tcb,
@@ -275,18 +284,6 @@ bool heat_status_set(HeatStatus status) {
     if (!post_cmd(&cmd)) {
         return false;
     }
-
-    if (s_rt.tick_timer) {
-        if (status == HEAT_STATUS_RUNNING) {
-            if (!osTimerIsRunning(s_rt.tick_timer)) {
-                osTimerStart(s_rt.tick_timer, CMSIS_TICKS(1000));
-            }
-        } else {
-            if (osTimerIsRunning(s_rt.tick_timer)) {
-                osTimerStop(s_rt.tick_timer);
-            }
-        }
-    }
     return true;
 }
 
@@ -309,7 +306,8 @@ void heat_level_up(void) {
     heat_control_snapshot(&snap);
     HeatLevel lv = (snap.level < HEAT_LEVEL_MAX) ? (HeatLevel)(snap.level + 1) : HEAT_LEVEL_MAX;
     if (lv == HEAT_LEVEL_MAX && snap.level == HEAT_LEVEL_MAX) {
-        heat_indicator_beep(HEAT_BUZZER_BEEP_COUNT * 100U);
+        heat_cmd_t b = {.type = HEAT_CMD_BEEP};
+        (void)post_cmd(&b);
     }
     (void)heat_level_set(lv);
 }
@@ -319,7 +317,8 @@ void heat_level_down(void) {
     heat_control_snapshot(&snap);
     HeatLevel lv = (snap.level > HEAT_LEVEL_1) ? (HeatLevel)(snap.level - 1) : HEAT_LEVEL_1;
     if (lv == HEAT_LEVEL_1 && snap.level == HEAT_LEVEL_1) {
-        heat_indicator_beep(HEAT_BUZZER_BEEP_COUNT * 100U);
+        heat_cmd_t b = {.type = HEAT_CMD_BEEP};
+        (void)post_cmd(&b);
     }
     (void)heat_level_set(lv);
 }

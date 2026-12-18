@@ -45,7 +45,12 @@ static bool rtc_port(uint32_t utc) {
     return true;
 }
 
-static void wr_cb(RegisterID reg, uint16_t v) { g_regs[reg] = v; }
+static bool g_reject_write = false;
+static bool wr_cb(RegisterID reg, uint16_t v) {
+    if (g_reject_write) { return false; }
+    g_regs[reg] = v;
+    return true;
+}
 static uint16_t rd_cb(RegisterID reg) { return register_read_unlocked(reg); }
 
 static void build_frame(uint8_t* out, uint16_t* n, uint8_t addr, uint8_t fn,
@@ -62,7 +67,7 @@ int main(void) {
     int fail = 0;
 
     /* ---- 1. 读全部 12 个寄存器：不应死锁、响应长度正确 ---- */
-    protocol_init();
+    if (!protocol_init()) { printf("  FAIL protocol_init returned false\n"); fail = 1; }
     protocol_set_tx(tx_port);
     protocol_set_rtc_writer(rtc_port);
     protocol_register_read_callback(rd_cb);
@@ -163,6 +168,44 @@ int main(void) {
            关键是必须能进入该分支且未死锁 */
         printf("[10] write utc pair: result=%d lock_fail=%d\n", r, g_lock_fail);
         if (g_lock_fail) { printf("  FAIL deadlock\n"); fail=1; }
+    }
+
+    /* 11. 0x03 尾部多 1 字节必须拒绝 */
+    {
+        uint8_t f[16]; uint16_t n;
+        build_frame(f, &n, 0x01, 0x03, REG_HEATING_STATUS, 3); /* 8 字节，CRC 在 f[6..7] */
+        f[6] = 0x00; /* 在 CRC 前追加 1 字节垃圾数据：载荷变 7 字节 */
+        uint16_t crc = _calc_check_value(f, 7);
+        f[7] = (uint8_t)(crc & 0xff); f[8] = (uint8_t)((crc >> 8) & 0xff);
+        r = protocol_process_frame(f, 9, resp, &resp_len);
+        if (r != PROTOCOL_ERR_INVALID_FRAME) { printf("  FAIL extra byte 03\n"); fail = 1; }
+    }
+    /* 12. 只写 UTC 低位（单寄存器写）必须拒绝 */
+    {
+        build_frame(req, &reqlen, 0x01, 0x06, REG_UTC_TIMESTAMP_LOW, 0x1234);
+        r = protocol_process_frame(req, reqlen, resp, &resp_len);
+        if (r != PROTOCOL_ERR_INVALID_VALUE) { printf("  FAIL utc low single\n"); fail = 1; }
+    }
+    /* 13. 0x10 从 UTC 低位起写 2 个寄存器必须拒绝 */
+    {
+        uint8_t f[16] = {0x01, 0x10, 0x00, REG_UTC_TIMESTAMP_LOW, 0x00, 0x02, 0x04, 0x12, 0x34, 0x56, 0x78};
+        uint16_t crc = _calc_check_value(f, 11);
+        f[11] = (uint8_t)(crc & 0xff); f[12] = (uint8_t)((crc >> 8) & 0xff);
+        r = protocol_process_frame(f, 13, resp, &resp_len);
+        if (r != PROTOCOL_ERR_INVALID_VALUE) { printf("  FAIL utc low multi\n"); fail = 1; }
+    }
+    /* 14. 写回调失败：返回设备失败 0x04 且寄存器不被脏写 */
+    {
+        build_frame(req, &reqlen, 0x01, 0x06, REG_HEATING_LEVEL, 2);
+        g_reject_write = true;
+        uint16_t before = register_read(REG_HEATING_LEVEL);
+        r = protocol_process_frame(req, reqlen, resp, &resp_len);
+        g_reject_write = false;
+        uint16_t after = register_read(REG_HEATING_LEVEL);
+        if (r != PROTOCOL_ERR_DEVICE_FAILURE || resp[1] != (uint8_t)(0x06 | 0x80) || resp[2] != 0x04 || after != before) {
+            printf("  FAIL callback reject r=%d resp=%02X %02X reg %u->%u\n", r, resp[1], resp[2], before, after);
+            fail = 1;
+        }
     }
 
     printf(fail ? "\n== SOME TESTS FAILED ==\n" : "\n== ALL MODBUS TESTS PASSED ==\n");

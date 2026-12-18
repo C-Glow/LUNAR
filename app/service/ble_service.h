@@ -27,7 +27,7 @@ typedef enum {
 /* 帧处理回调：上层注册以解耦协议层 */
 typedef void (*ble_frame_cb_t)(const uint8_t* data, uint16_t len, bool is_modbus);
 
-void ble_service_init(void);
+bool ble_service_start(void);
 
 /**
  * @brief 处理一帧 AT 命令（含 LED 动作执行）

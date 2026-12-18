@@ -38,6 +38,7 @@ typedef enum {
     HEAT_CMD_NTC_FAULT,
     HEAT_CMD_NTC_READ_FAIL,
     HEAT_CMD_CLEAR_FAULT,
+    HEAT_CMD_BEEP,
 } heat_cmd_type_t;
 
 typedef struct {
@@ -80,6 +81,7 @@ typedef struct {
     uint16_t max_timer_min;
     uint8_t ntc_fail_threshold;
     float level_temp[HEAT_LEVEL_MAX + 1];
+    float max_temp_c; /**< 绝对温度上限，超过即锁存故障并停机 */
 } heat_control_cfg_t;
 
 /** 初始化；cfg 传 NULL 时使用内置默认参数 */

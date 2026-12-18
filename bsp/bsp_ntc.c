@@ -6,12 +6,15 @@
  */
 
 #include "bsp_ntc.h"
+#include <stddef.h>
 
 #define ADC_MAX_VALUE 4095
 #define ADC_DMA_BUF_SIZE 16
 #define TEMP_MIN_VALID (-20.0f)
 #define TEMP_MAX_VALID 100.0f
-#define STUCK_THRESHOLD 10
+/* 原始 ADC 样本连续无变化达 60 次（2 s 采样周期下约 120 s）才判卡死，避开稳态噪声误报 */
+#define STUCK_THRESHOLD 60
+#define STUCK_RANGE_MAX 0U
 
 /* 查表数据，驻留 Flash */
 static const uint16_t ntc_adc_table[] = {
@@ -144,20 +147,19 @@ static float ntc_low_pass(float new_val, float last_val) {
     return NTC_LOW_PASS_ALPHA * new_val + (1.0f - NTC_LOW_PASS_ALPHA) * last_val;
 }
 
-static bool ntc_detect_fault(uint32_t adc_val) {
+static bool ntc_detect_fault(uint32_t raw_adc) {
     /* 开路 / 短路 */
-    if (adc_val >= ADC_MAX_VALUE - 10) {
+    if (raw_adc >= ADC_MAX_VALUE - 10) {
         s_inst.fault_active = true;
         return true;
     }
-    if (adc_val <= 10) {
+    if (raw_adc <= 10) {
         s_inst.fault_active = true;
         return true;
     }
 
-    /* 卡死：8 点滑窗极差持续 <=1 LSB 且累计达阈值。
-     * 用极差而非"值相同"，避免温度进入死区后读数稳定被误判。 */
-    s_inst.range_win[s_inst.range_idx] = adc_val;
+    /* 卡死判定必须看原始样本：滑动平均会稀释恒定输入，导致开路/短路被延迟发现 */
+    s_inst.range_win[s_inst.range_idx] = raw_adc;
     s_inst.range_idx                   = (uint8_t)((s_inst.range_idx + 1U) & 7U);
     if (s_inst.range_idx == 0U) {
         s_inst.range_win_full = true;
@@ -174,7 +176,7 @@ static bool ntc_detect_fault(uint32_t adc_val) {
                 mx = s_inst.range_win[i];
             }
         }
-        if ((mx - mn) <= 1U) {
+        if ((mx - mn) <= STUCK_RANGE_MAX) {
             if (++s_inst.stuck_counter >= STUCK_THRESHOLD) {
                 s_inst.fault_active = true;
                 return true;
@@ -234,11 +236,14 @@ static int ntc_dma_extract(uint32_t* dest, uint8_t n) {
 }
 #endif
 
-static int ntc_sample(uint32_t* adc_out) {
+static int ntc_sample(uint32_t* adc_out, uint32_t* raw_out) {
     uint32_t raw[NTC_FILTER_SAMPLES];
 #if NTC_USE_DMA
     if (ntc_dma_extract(raw, NTC_FILTER_SAMPLES) != 0) {
         *adc_out = ADC_MAX_VALUE / 2;
+        if (raw_out) {
+            *raw_out = ADC_MAX_VALUE / 2;
+        }
         return -1;
     }
 #else
@@ -247,17 +252,26 @@ static int ntc_sample(uint32_t* adc_out) {
         if (HAL_ADC_Start(s_inst.hadc) != HAL_OK) {
             HAL_ADC_Stop(s_inst.hadc);
             *adc_out = ADC_MAX_VALUE / 2;
+            if (raw_out) {
+                *raw_out = ADC_MAX_VALUE / 2;
+            }
             return -1;
         }
         if (HAL_ADC_PollForConversion(s_inst.hadc, 2) != HAL_OK) {
             HAL_ADC_Stop(s_inst.hadc);
             *adc_out = ADC_MAX_VALUE / 2;
+            if (raw_out) {
+                *raw_out = ADC_MAX_VALUE / 2;
+            }
             return -1; /* 转换失败不能当作有效样本 */
         }
         raw[i] = HAL_ADC_GetValue(s_inst.hadc);
         HAL_ADC_Stop(s_inst.hadc);
     }
 #endif
+    if (raw_out) {
+        *raw_out = raw[0];
+    }
     *adc_out = ntc_moving_avg(ntc_median(raw, NTC_FILTER_SAMPLES));
     return 0;
 }
@@ -337,7 +351,8 @@ bsp_status_t bsp_ntc_read(float* temp_c) {
     }
 
     uint32_t adc_val;
-    if (ntc_sample(&adc_val) != 0) {
+    uint32_t raw_adc;
+    if (ntc_sample(&adc_val, &raw_adc) != 0) {
         *temp_c = s_inst.is_first_sample ? 25.0f : s_inst.last_filtered_temp;
         return BSP_ERROR;
     }
@@ -345,7 +360,7 @@ bsp_status_t bsp_ntc_read(float* temp_c) {
         adc_val = ADC_MAX_VALUE;
     }
 
-    if (ntc_detect_fault(adc_val)) {
+    if (ntc_detect_fault(raw_adc)) {
         *temp_c = s_inst.last_filtered_temp;
         return BSP_ERR_HW;
     }
@@ -376,7 +391,7 @@ bsp_status_t bsp_ntc_get_adc(uint32_t* adc_val) {
     if (!adc_val) {
         return BSP_ERR_PARAM;
     }
-    return (ntc_sample(adc_val) == 0) ? BSP_OK : BSP_ERROR;
+    return (ntc_sample(adc_val, NULL) == 0) ? BSP_OK : BSP_ERROR;
 }
 
 bool bsp_ntc_is_fault(void) {

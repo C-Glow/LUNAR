@@ -36,6 +36,7 @@ typedef enum {
     PROTOCOL_ERR_WRITE_ONLY,
     PROTOCOL_ERR_READ_ONLY,
     PROTOCOL_ERR_BUSY,
+    PROTOCOL_ERR_DEVICE_FAILURE,
 } ProtocolResult;
 
 /* 寄存器 ID */
@@ -59,7 +60,8 @@ typedef enum {
  * 回调内严禁调用 register_read / register_write / register_batch_write / register_batch_read，
  * 否则会对同一个非递归互斥量二次 acquire，任务永久阻塞（osWaitForever）。
  * 需要原始寄存器值时请使用 register_read_unlocked()。 */
-typedef void (*RegisterWriteCallback)(RegisterID reg, uint16_t value);
+/* 返回 false 表示应用层拒绝/失败；协议层回 0x04 异常，且该寄存器保持原值 */
+typedef bool (*RegisterWriteCallback)(RegisterID reg, uint16_t value);
 typedef uint16_t (*RegisterReadCallback)(RegisterID reg);
 
 /* 外部端口（依赖注入，使协议层零 BSP 依赖） */
@@ -78,7 +80,7 @@ typedef bool (*protocol_rtc_fn_t)(uint32_t utc);
 extern const RegisterDescriptor g_register_table[REG_COUNT];
 
 /* 基础协议接口 */
-void protocol_init(void);  // 初始化协议模块（创建互斥锁）
+bool protocol_init(void);  // 初始化协议模块（创建互斥锁），失败返回 false
 
 /**
  * @brief 注入响应发送端口

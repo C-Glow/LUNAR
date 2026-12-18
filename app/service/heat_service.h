@@ -18,6 +18,7 @@ typedef void (*heat_upload_cb_t)(void);
 typedef void (*heat_state_cb_t)(HeatStatus status);
 
 bool heat_task_init(void);
+bool heat_task_start(void);
 void heat_task_deinit(void);
 
 void heat_service_set_upload_handler(heat_upload_cb_t cb);

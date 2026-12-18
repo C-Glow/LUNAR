@@ -31,13 +31,14 @@ static heat_control_cfg_t default_cfg(void) {
     c.pid_deadband       = 1.0f;
     c.pid_out_min        = 0;
     c.pid_out_max        = 100;
-    c.pid_integral_limit = 30.0f;
+    c.pid_integral_limit = 60.0f;
     c.pid_d_filter       = 0.1f;
     c.max_timer_min      = 720;
     c.ntc_fail_threshold = 3;
     c.level_temp[HEAT_LEVEL_1] = 35.0f;
     c.level_temp[HEAT_LEVEL_2] = 45.0f;
     c.level_temp[HEAT_LEVEL_3] = 55.0f;
+    c.max_temp_c               = 70.0f;
     return c;
 }
 
@@ -183,6 +184,7 @@ int main(void) {
            out.fault_active);
     CHECK(out.status == HEAT_STATUS_STOP, "NTC failure threshold must stop heating");
     CHECK(out.power_percent == 0, "NTC failure must zero power");
+    CHECK(out.fault_active, "NTC failure must latch fault");
 
     /*==================================================================
      * 9. 传感器无效时不得输出功率（temp_valid=false）
@@ -238,6 +240,94 @@ int main(void) {
     heat_control_snapshot(&snap);
     printf("[11] after 30 ticks of 2min timer: remain_sec=%u\n", snap.remain_sec);
     CHECK(snap.remain_sec == 90, "remain should be 120-30=90 sec");
+
+    /* 12. 间歇失败：有效读数必须清零失败计数 */
+    {
+        heat_control_cfg_t c_ = default_cfg();
+        heat_control_init(&c_);
+        send_status(HEAT_STATUS_RUNNING);
+        step(25.0f, &out);
+        for (int k = 0; k < 4; k++) {
+            heat_cmd_t f = {.type = HEAT_CMD_NTC_READ_FAIL};
+            heat_control_send(&f);
+            heat_control_step(500, 0.0f, false, &out);
+            step(25.0f, &out);
+            CHECK(out.status == HEAT_STATUS_RUNNING, "intermittent fail must not stop");
+            CHECK(!out.fault_active, "intermittent fail must not latch fault");
+        }
+    }
+    /* 13. 故障锁存：未 CLEAR_FAULT 前禁止重新启动 */
+    {
+        heat_control_cfg_t c_ = default_cfg();
+        heat_control_init(&c_);
+        send_status(HEAT_STATUS_RUNNING);
+        step(25.0f, &out);
+        for (int k = 0; k < 3; k++) {
+            heat_cmd_t f = {.type = HEAT_CMD_NTC_READ_FAIL};
+            heat_control_send(&f);
+            heat_control_step(500, 0.0f, false, &out);
+        }
+        CHECK(out.status == HEAT_STATUS_STOP && out.fault_active, "3 fails must latch fault");
+        send_status(HEAT_STATUS_RUNNING);
+        step(25.0f, &out);
+        CHECK(out.status == HEAT_STATUS_STOP, "running must be rejected while fault latched");
+        heat_cmd_t clr = {.type = HEAT_CMD_CLEAR_FAULT};
+        heat_control_send(&clr);
+        step(25.0f, &out);
+        CHECK(!out.fault_active, "clear fault must unlatch");
+        send_status(HEAT_STATUS_RUNNING);
+        step(25.0f, &out);
+        CHECK(out.status == HEAT_STATUS_RUNNING && out.power_percent > 0, "restart after clear");
+    }
+
+    /* 14. 定时到期后继续 tick：必须保持 STOP、remain=0、power=0 */
+    {
+        heat_control_cfg_t c_ = default_cfg();
+        heat_control_init(&c_);
+        send_timer(1);
+        send_status(HEAT_STATUS_RUNNING);
+        step(25.0f, &out);
+        for (int i = 0; i < 61; i++) { send_tick(); heat_control_step(0, 25.0f, true, &out); }
+        for (int i = 0; i < 10; i++) {
+            send_tick();
+            step(25.0f, &out);
+            CHECK(out.status == HEAT_STATUS_STOP, "must stay STOP after expiry");
+            CHECK(out.remain_sec == 0 && out.power_percent == 0, "no output after expiry");
+        }
+    }
+
+    /* 15. 边界提示音通过控制命令产生一次 buzzer_beep 脉冲 */
+    {
+        heat_control_cfg_t c_ = default_cfg();
+        heat_control_init(&c_);
+        heat_cmd_t b = {.type = HEAT_CMD_BEEP};
+        heat_control_send(&b);
+        step(25.0f, &out);
+        CHECK(out.buzzer_beep, "HEAT_CMD_BEEP must request beep");
+        step(25.0f, &out);
+        CHECK(!out.buzzer_beep, "beep must be one-shot");
+    }
+
+    /* 16. 独立过温保护：>70°C 立即停机并锁存，清除前禁止重启 */
+    {
+        heat_control_cfg_t c_ = default_cfg();
+        heat_control_init(&c_);
+        send_status(HEAT_STATUS_RUNNING);
+        step(25.0f, &out);
+        step(80.0f, &out);
+        CHECK(out.status == HEAT_STATUS_STOP && out.power_percent == 0, "over-temp must stop");
+        CHECK(out.fault_active, "over-temp must latch fault");
+        send_status(HEAT_STATUS_RUNNING);
+        step(50.0f, &out);
+        CHECK(out.status == HEAT_STATUS_STOP, "restart rejected while over-temp latched");
+        heat_cmd_t clr = {.type = HEAT_CMD_CLEAR_FAULT};
+        heat_control_send(&clr);
+        step(50.0f, &out);
+        CHECK(!out.fault_active, "clear fault after cooling");
+        send_status(HEAT_STATUS_RUNNING);
+        step(50.0f, &out);
+        CHECK(out.status == HEAT_STATUS_RUNNING, "restart allowed after clear");
+    }
 
     printf(g_fail ? "\n== SOME TESTS FAILED ==\n" : "\n== ALL HEAT CONTROL TESTS PASSED ==\n");
     return g_fail;

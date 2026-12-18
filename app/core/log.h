@@ -16,13 +16,14 @@
 #if LOG_ENABLE
 
 #include <stdarg.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** 日志写出器签名 */
-typedef int (*log_writer_t)(const char* fmt, ...);
+/** 日志写出器签名：只接收已格式化缓冲，避免二次格式化叠加栈占用 */
+typedef void (*log_writer_t)(const char* buf, uint32_t len);
 
 /** 注册写出器；传 NULL 丢弃所有日志。须在调度器启动后、任务主循环前调用。 */
 void log_set_writer(log_writer_t writer);
